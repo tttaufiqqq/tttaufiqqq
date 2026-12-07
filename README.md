@@ -9,6 +9,103 @@
 | [Cache-Aside Architecture on Azure](https://github.com/tttaufiqqq/azure-cache-aside-infra-architecture) | ![Bicep](https://img.shields.io/badge/Bicep-0078D4?style=flat-square&logo=microsoftazure&logoColor=white) ![Azure](https://img.shields.io/badge/Azure_App_Service-0078D4?style=flat-square&logo=microsoftazure&logoColor=white) ![Redis](https://img.shields.io/badge/Azure_Managed_Redis-DC382D?style=flat-square&logo=redis&logoColor=white) ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-336791?style=flat-square&logo=postgresql&logoColor=white) ![Node.js](https://img.shields.io/badge/Node.js-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![k6](https://img.shields.io/badge/k6-7D64FF?style=flat-square&logo=k6&logoColor=white) ![Bash](https://img.shields.io/badge/Bash-4EAA25?style=flat-square&logo=gnubash&logoColor=white) | <ul><li>Bicep implementation of the cache-aside pattern: App Service, Azure Managed Redis and PostgreSQL, plus a [Node.js API](https://github.com/tttaufiqqq/azure-cache-aside-app) for the read and write paths</li><li>Data traffic on private endpoints, with passwordless access to both data services through a user-assigned managed identity and Microsoft Entra ID</li><li>k6 load test: 2,876 requests, 0% failed, 94.46% cache hit rate, and a fallback to PostgreSQL when the cache fails</li></ul> |
 | [Azure Administration Lab (AZ-104 Aligned)](https://github.com/tttaufiqqq/azure-az104-lab) | ![Azure](https://img.shields.io/badge/Azure-0078D4?style=flat-square&logo=microsoftazure&logoColor=white) ![Entra ID](https://img.shields.io/badge/Entra_ID-0078D4?style=flat-square&logo=microsoftazure&logoColor=white) ![Azure Monitor](https://img.shields.io/badge/Azure_Monitor-0078D4?style=flat-square&logo=microsoftazure&logoColor=white) ![Azure Backup](https://img.shields.io/badge/Azure_Backup-0078D4?style=flat-square&logo=microsoftazure&logoColor=white) ![App Service](https://img.shields.io/badge/App_Service-0078D4?style=flat-square&logo=microsoftazure&logoColor=white) ![ARM](https://img.shields.io/badge/ARM_Templates-0078D4?style=flat-square&logo=microsoftazure&logoColor=white) | <ul><li>One connected environment across six projects: Entra ID, RBAC with a custom role, VNet with a private-endpoint storage account, VM security, monitoring and App Service</li><li>Conditional Access with MFA, PIM with approval-based activation, and a completed access review</li><li>Azure Monitor alerts and KQL, a tested Azure Backup restore, and a Node.js [web app](https://github.com/tttaufiqqq/az104-webapp) with slot swaps, autoscale and backup</li></ul> |
 
+### Azure Networking Highlights
+
+Taken from each repo's Terraform/Bicep and its recorded test output or portal screenshots. Each "Evidence" line names what was observed; anything that was only defined in code is marked.
+
+<details>
+<summary><b>Laravel on AKS</b>: 1 VNet, 7 subnets, WAF in, firewall out, no public databases</summary>
+
+| Subnet (VNet `10.20.0.0/16`) | Range | Purpose |
+|---|---|---|
+| `snet-aks` | `10.20.0.0/22` | AKS nodes (Azure CNI Overlay); default route sent to the firewall |
+| `snet-postgres` / `snet-mysql` | `10.20.4.0/27` / `10.20.4.32/27` | Delegated to PostgreSQL and MySQL Flexible Server |
+| `snet-vm` | `10.20.5.0/27` | MariaDB VM, NAT gateway for outbound |
+| `snet-pe` | `10.20.5.32/27` | Private endpoints: Key Vault, Blob Storage, registry |
+| `snet-appgw` | `10.20.6.0/24` | Application Gateway WAF_v2 |
+| `AzureFirewallSubnet` | `10.20.7.0/26` | Azure Firewall Standard |
+
+| Where | Direction | Rule |
+|---|---|---|
+| `nsg-vm` (MariaDB) | Inbound | Allow TCP 3306 from `10.20.0.0/22` (priority 100), deny all else (4000) |
+| `nsg-appgw` | Inbound | Allow `GatewayManager` 65200-65535, `AzureLoadBalancer`, and TCP 80/443 from `Internet`; the WAF policy then blocks clients outside the allow-list |
+| Firewall (AKS egress) | Outbound | `0.0.0.0/0` via the firewall; allowed only by FQDN (AKS tag, Azure control plane, `*.azurecr.io`, monitoring, Argo CD image hosts, `*.toyyibpay.com`) plus UDP 123 and `AzureCloud` 443/9000/1194 |
+
+**Evidence:** route `0.0.0.0/0` to `10.20.7.4` (F2); `github.com`, `login.microsoftonline.com` and `dev.toyyibpay.com` reachable from a pod, while `example.com`, `www.bing.com` and `api.ipify.org` blocked (F3, F4), with the denials in the firewall log (F7). Pod resolves the databases to `10.20.4.4`, `10.20.4.36` and `10.20.5.4` and reaches ports 5432/3306 (N1). PostgreSQL and MySQL `publicNetworkAccess: Disabled` and the VM has no public IP (N2). Key Vault, Blob and registry names resolve to `10.20.5.36-39` (P2), and the app still read secrets after the AKS subnet was removed from their firewalls (P4). WAF in Prevention mode with OWASP 3.2 blocked SQL injection and XSS probes (E5, E7).
+**Not separately tested:** the NSG's deny rule on its own. The AKS API server is public, restricted to the admin's IP and the firewall's.
+
+</details>
+
+<details>
+<summary><b>BuzzyHive on Container Apps</b>: 3 subnets, each with an NSG</summary>
+
+| Subnet (VNet `vnet-hive-lab`, `10.0.0.0/16`) | Range | Purpose |
+|---|---|---|
+| `snet-aca` | `10.0.0.0/23` | Container Apps environment (delegated to `Microsoft.App`) |
+| `snet-pe` | `10.0.2.0/24` | Private endpoints: Key Vault, Storage |
+| `snet-mysql` | `10.0.4.0/28` | MySQL Flexible Server (delegated), no public endpoint |
+
+| NSG | Direction | Rule |
+|---|---|---|
+| `nsg-snet-aca` | Inbound | `allow-web-in`: TCP 80/443 from `Internet` |
+| `nsg-snet-pe` | Inbound | `allow-aca-to-pe`: TCP 443 from `10.0.0.0/23` to `10.0.2.0/24`; `deny-other-in` (4000) |
+| `nsg-snet-mysql` | Inbound | `allow-aca-to-mysql`: TCP 3306 from `10.0.0.0/23` |
+
+Three private DNS zones are linked: Key Vault, Blob and MySQL. IoT Hub, the Function and Azure ML sit outside the VNet; the Function reaches Laravel over its public ingress, protected by an API key.
+**Evidence:** portal screenshots of `nsg-snet-mysql` (one custom inbound rule from the apps subnet) and `nsg-snet-aca` (80/443 from the internet), plus the subnet and delegation view.
+**Not separately tested:** the project's own log says the Container Apps NSG rule was not tested on its own (the site and Jobs worked with it in place).
+
+</details>
+
+<details>
+<summary><b>Virtual WAN: Private Link + DNS</b>: hub-and-spoke, default-deny NSGs</summary>
+
+| VNet | Range | Role |
+|---|---|---|
+| Virtual WAN hub (secured, Azure Firewall with DNS proxy `10.100.0.132`) | `10.100.0.0/23` | Routes and filters all spoke traffic |
+| Workload | `10.1.0.0/16` (`10.1.0.0/24` client, `10.1.2.0/24` private endpoint) | Client VM and storage account with public access disabled |
+| DNS extension | `10.200.0.0/16` (resolver `10.200.1.0/28`, inbound endpoint `10.200.1.4`) | DNS Private Resolver |
+| Bastion (optional) | `10.201.0.0/16` (`10.201.0.0/26`) | SSH to the VM with no public IP |
+| Region 2 (optional) | hub `10.101.0.0/23`, workload `10.11.0.0/16`, DNS `10.210.0.0/16` | Same pattern, shared private DNS zone |
+
+| NSG | Direction | Rule |
+|---|---|---|
+| Workload subnet | Outbound | Allow 443 from the client ASG to the storage ASG (100); allow 53 to the firewall `/32` (110). No explicit deny rule; the default route goes through the firewall |
+| Workload subnet | Inbound | Allow 22 from the Bastion subnet (120), only when Bastion is enabled |
+| Private endpoint subnet | Inbound | Allow 443 from the client ASG to the storage ASG (100); deny all in and out (4096) |
+| DNS extension | Inbound | Allow 53 from the hub prefix; deny all in and out |
+
+**Evidence:** with the fix off, the storage account resolved to the public IP `20.60.104.1`; with it on, to the private endpoint `10.1.2.4`. Region 1's client resolved region 2's storage to `10.11.2.4`, but the connection failed, and the firewall log shows `Action = Deny` with "No rule matched" on port 443. The VNet's DNS server is the firewall (`10.100.0.132`), shown in the portal.
+
+</details>
+
+<details>
+<summary><b>Cache-Aside on Azure</b>: VNet integration + private endpoints, public access off</summary>
+
+| Subnet (VNet `10.20.0.0/16`) | Range | Purpose |
+|---|---|---|
+| `snet-app` | `10.20.1.0/24` | App Service VNet integration, delegated to `Microsoft.Web/serverFarms`, all outbound routed through the VNet |
+| `snet-private-endpoints` | `10.20.2.0/24` | One private endpoint each for PostgreSQL and Redis |
+
+Private DNS zones `privatelink.postgres.database.azure.com` and `privatelink.redis.azure.net` are linked to the VNet. PostgreSQL and Redis both have `publicNetworkAccess: Disabled`.
+**No NSGs are defined in this project:** isolation comes from disabling public access, the private endpoints and the delegated subnet.
+**Evidence:** the app, which can only run inside Azure, reached both services and served a 94.46% cache hit rate under the k6 test.
+
+</details>
+
+<details>
+<summary><b>AZ-104 Lab</b>: portal-built VNet, NSG and private endpoint</summary>
+
+| Item | Detail |
+|---|---|
+| VNet `vnet-lab` | `10.0.0.0/16`: `snet-resources` `10.0.1.0/24`, `snet-privateendpoints` `10.0.2.0/24` |
+| `nsg-resources` | Inbound RDP allowed from my IP only; outbound allowed within the VNet; attached to `snet-resources` |
+| Storage `stlablab` | Public access disabled, reached only through `pe-stlablab-blob` at `10.0.2.4`, with a linked private DNS zone |
+
+**Evidence:** screenshots of the NSG inbound and outbound rules and the subnet association, and the DNS lookup resolving the storage name to a `10.0.2.x` address.
+
+</details>
+
 ---
 
 ## System Projects
